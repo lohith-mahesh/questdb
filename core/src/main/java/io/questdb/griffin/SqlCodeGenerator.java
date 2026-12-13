@@ -289,6 +289,7 @@ import io.questdb.griffin.engine.join.UnnestSource;
 import io.questdb.griffin.engine.join.VarcharToSymbolJoinKeyMapping;
 import io.questdb.griffin.engine.join.WindowJoinFastRecordCursorFactory;
 import io.questdb.griffin.engine.join.WindowJoinRecordCursorFactory;
+import io.questdb.griffin.engine.join.WildcardJoinRecordCursorFactory;
 import io.questdb.griffin.engine.lv.LiveViewRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.EncodedSortLightRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.EncodedSortLimitedLightRecordCursorFactory;
@@ -7814,12 +7815,30 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         master = null;
                                         master = materialize(masterToMaterialize, true);
                                     }
-                                    master = new CrossJoinRecordCursorFactory(
-                                            createJoinMetadata(masterAlias, masterMetadata, slaveModel.getName(), slaveMetadata),
-                                            master,
-                                            slaveToFree,
-                                            masterMetadata.getColumnCount()
+                                    final RecordMetadata crossMetadata = createJoinMetadata(
+                                            masterAlias, masterMetadata, slaveModel.getName(), slaveMetadata
                                     );
+                                    final ExpressionNode postFilter = slaveModel.getPostJoinWhereClause();
+                                    final int split = masterMetadata.getColumnCount();
+                                    if (slaveToFree.recordCursorSupportsRandomAccess()
+                                            && postFilter != null && isLikeKeyword(postFilter.token)
+                                            && postFilter.lhs != null && postFilter.lhs.type == ExpressionNode.LITERAL
+                                            && postFilter.rhs != null && postFilter.rhs.type == ExpressionNode.LITERAL) {
+                                        final int textIndex = SqlUtil.getColumnIndexQuiet(crossMetadata, postFilter.lhs.token);
+                                        final int patternIndex = SqlUtil.getColumnIndexQuiet(crossMetadata, postFilter.rhs.token);
+                                        if (textIndex >= 0 && textIndex < split && patternIndex >= split
+                                                && ColumnType.isVarchar(crossMetadata.getColumnType(textIndex))
+                                                && ColumnType.isVarchar(crossMetadata.getColumnType(patternIndex))) {
+                                            // The existing post-join filter remains the exact predicate.
+                                            master = new WildcardJoinRecordCursorFactory(
+                                                    crossMetadata, master, slaveToFree, textIndex, patternIndex - split
+                                            );
+                                        } else {
+                                            master = new CrossJoinRecordCursorFactory(crossMetadata, master, slaveToFree, split);
+                                        }
+                                    } else {
+                                        master = new CrossJoinRecordCursorFactory(crossMetadata, master, slaveToFree, split);
+                                    }
                                 }
                                 masterAlias = null;
                                 break;

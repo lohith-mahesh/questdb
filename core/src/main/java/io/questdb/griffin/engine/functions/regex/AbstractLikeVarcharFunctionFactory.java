@@ -25,12 +25,14 @@
 package io.questdb.griffin.engine.functions.regex;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
@@ -151,10 +153,94 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
             return new AbstractLikeStrFunctionFactory.BindLikeStrFunction(value, pattern, isCaseInsensitive());
         }
 
-        throw SqlException.$(argPositions.getQuick(1), "use constant or bind variable");
+        if (isCaseInsensitive()) {
+            throw SqlException.$(argPositions.getQuick(1), "use constant or bind variable");
+        }
+        return new DynamicLikeFunction(value, pattern);
+    }
+
+    // Greedy backtracking only to the last percent. No regex compilation, recursive stack,
+    // or per-comparison allocation. Underscores consume one Unicode code point.
+    private static boolean matches(CharSequence text, CharSequence pattern) {
+        if (text == null || pattern == null || pattern.length() == 0) {
+            return false;
+        }
+        final int patternLen = pattern.length();
+        if (pattern.charAt(patternLen - 1) == '\\') {
+            int i = patternLen - 1;
+            while (i >= 0 && pattern.charAt(i) == '\\') {
+                i--;
+            }
+            if (((patternLen - 1 - i) & 1) != 0) {
+                throw CairoException.nonCritical().put("LIKE pattern must not end with escape character");
+            }
+        }
+        final int textLen = text.length();
+        int p = 0;
+        int t = 0;
+        int starPattern = -1;
+        int starText = -1;
+        while (t < textLen) {
+            if (p < patternLen) {
+                final char c = pattern.charAt(p);
+                if (c == '%') {
+                    starPattern = ++p;
+                    starText = t;
+                    continue;
+                }
+                final int literalPos = c == '\\' ? p + 1 : p;
+                final int patternCodePoint = Character.codePointAt(pattern, literalPos);
+                final int textCodePoint = Character.codePointAt(text, t);
+                if (c == '_' || patternCodePoint == textCodePoint) {
+                    t += Character.charCount(textCodePoint);
+                    p = literalPos + Character.charCount(patternCodePoint);
+                    continue;
+                }
+            }
+            if (starPattern == -1) {
+                return false;
+            }
+            starText += Character.charCount(Character.codePointAt(text, starText));
+            t = starText;
+            p = starPattern;
+        }
+        while (p < patternLen && pattern.charAt(p) == '%') {
+            p++;
+        }
+        return p == patternLen;
     }
 
     protected abstract boolean isCaseInsensitive();
+
+    private static class DynamicLikeFunction extends BooleanFunction implements BinaryFunction {
+        private final Function pattern;
+        private final Function value;
+
+        private DynamicLikeFunction(Function value, Function pattern) {
+            this.value = value;
+            this.pattern = pattern;
+        }
+
+        @Override
+        public boolean getBool(Record rec) {
+            return matches(value.getStrA(rec), pattern.getStrB(rec));
+        }
+
+        @Override
+        public Function getLeft() {
+            return value;
+        }
+
+        @Override
+        public Function getRight() {
+            return pattern;
+        }
+
+        @Override
+        public void toPlan(PlanSink sink) {
+            sink.val(value).val(" like ").val(pattern);
+        }
+    }
 
     /**
      * Optimized variant of {@link ConstContainsVarcharFunction} with SWAR-based contains implementation.

@@ -297,11 +297,93 @@ public class LikeVarcharFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testNonConstantExpression() throws Exception {
+    public void testColumnPattern() throws Exception {
         assertMemoryLeak(() -> {
-            execute("create table x as (select rnd_varchar() name from long_sequence(10))");
-            assertQuery("select * from x where name like rnd_str('foo','bar')")
-                    .fails(32, "use constant or bind variable");
+            execute("create table x (id int, name varchar, pattern varchar)");
+            execute("""
+                    insert into x values (1, 'abc', 'a%'), (2, 'abc', 'b%'),
+                    (3, 'a😂c', 'a_c'), (4, 'a%z', 'a\\%z'),
+                    (5, null, '%'), (6, 'abc', null), (7, '', ''),
+                    (8, 'ABC', 'abc'), (9, 'abcabc', '%bc%bc')
+                    """);
+            assertQuery("select id from x where name like pattern order by id")
+                    .noLeakCheck()
+                    .returns("id\n1\n3\n4\n9\n");
+        });
+    }
+
+    @Test
+    public void testWildcardInnerJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table logs (id int, msg varchar)");
+            execute("insert into logs values (1, 'err:α'), (2, 'warning'), (3, 'err:😂'), (4, null)");
+            execute("create table rules (rule_id int, pattern varchar)");
+            execute("insert into rules values (1, 'err:%'), (2, '%:_'), (3, 'WARNING'), (4, null), (5, 'err:%')");
+            assertQuery("select l.id, r.rule_id from logs l join rules r on l.msg like r.pattern order by l.id, r.rule_id")
+                    .noLeakCheck()
+                    .returns("id\trule_id\n1\t1\n1\t2\n1\t5\n3\t1\n3\t2\n3\t5\n");
+        });
+    }
+
+    @Test
+    public void testIndexedWildcardInnerJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table logs (id int, msg varchar)");
+            execute("""
+                    insert into logs values (1, 'she'), (2, 'he'), (3, 'hehe'), (4, '😀'),
+                    (5, 'a%z'), (6, null), (7, ''), (8, 'no-match')
+                    """);
+            execute("create table rules (rule_id int, pattern varchar)");
+            execute("insert into rules select (100 + x)::int, concat('unused', x, '%')::varchar from long_sequence(40)");
+            execute("""
+                    insert into rules values (1, '%she%'), (2, '%he%'), (3, 'he'), (4, '_'),
+                    (5, 'a\\%z'), (6, '%he%'), (7, '😀'), (8, ''), (9, null), (10, 'xhe%'),
+                    (11, '%'), (12, '%he%he%')
+                    """);
+            final String sql = "select l.id, r.rule_id from logs l join rules r on l.msg like r.pattern order by l.id, r.rule_id";
+            printSql("explain " + sql);
+            Assert.assertTrue(sink.toString(), sink.toString().contains("Adaptive Wildcard Join"));
+            assertQuery(sql).noLeakCheck().returns("""
+                    id	rule_id
+                    1	1
+                    1	2
+                    1	6
+                    1	11
+                    2	2
+                    2	3
+                    2	6
+                    2	11
+                    3	2
+                    3	6
+                    3	11
+                    3	12
+                    4	4
+                    4	7
+                    4	11
+                    5	5
+                    5	11
+                    7	11
+                    8	11
+                    """);
+            // Force a cross product and the scalar LIKE path without a direct RHS column.
+            assertSqlCursors(sql.replace("like r.pattern", "like case when r.rule_id > 0 then r.pattern else null end"), sql);
+        });
+    }
+
+    @Test
+    public void testDenseWildcardJoinAndReversedInputs() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table logs (msg varchar)");
+            execute("insert into logs values ('abc'), ('ABC'), (null), ('a')");
+            execute("create table rules (pattern varchar)");
+            execute("insert into rules select 'a%'::varchar from long_sequence(32)");
+            for (String from : new String[]{"logs l join rules r", "rules r join logs l"}) {
+                assertQuery("select count() from " + from + " on l.msg like r.pattern")
+                        .noRandomAccess()
+                        .expectSize()
+                        .noLeakCheck()
+                        .returns("count\n64\n");
+            }
         });
     }
 
